@@ -14,6 +14,18 @@
  *    150 us before the predicted payload. Every decode re-anchors phase and
  *    refines the slot period. Direction is flipped after repeated misses and
  *    the lock is dropped after two flips (back to search).
+ *
+ *    Slot scheduling follows the ELRS follower model: the reachability of a
+ *    slot (retune cost included) is checked before the LO moves, and a slot
+ *    that cannot be attempted is skipped without counting as a miss. Only a
+ *    captured slot that fails to decode advances the miss/flip counter.
+ *    Output lines are queued and drained with burst_serial_try_send() while
+ *    waiting for the next trigger, so a USB FIFO stall cannot cost a slot.
+ *
+ *    The bit stream is 4:1 decimated (boxcar of four pairs -> 4 MS/s, a
+ *    4 MS/s phase step and a faster discriminator DC tracker), which keeps
+ *    offset/noise tolerance and cuts decode cost ~4x so server slots fit the
+ *    4.98 ms budget.
  *  - HOTRC_S3_FIXED_FREQ=1: diagnostic park on 2441 MHz with the dual-buffer
  *    capture loop, used to isolate decoder/RF from FHSS timing.
  *
@@ -99,6 +111,10 @@ static volatile int64_t  s3_pll_T_q4 = HOTRC_SLOT_T_INIT_Q4;
 static volatile int32_t  s3_pll_err_q4 = 0;
 static volatile uint32_t s3_pll_miss = 0;
 static volatile uint32_t s3_pll_flip = 0;
+static volatile uint32_t s3_pll_late = 0;
+static volatile uint32_t s3_pll_attempt = 0;
+static volatile uint32_t s3_pll_ok = 0;
+static volatile uint32_t s3_retune_us = 800;
 static volatile int      s3_pll_ch = -1;
 
 static void hotrc_s3_state_cb(hotrc_link_state_t state, void *user) {
@@ -168,52 +184,55 @@ static uint32_t hotrc_s3_best_hdr(const uint8_t *bits, unsigned nbits) {
 
 #if HOTRC_S3_PLL_MODE && !HOTRC_S3_FIXED_FREQ
 /* Single-pass IQ10 -> DSSS bit extraction for the phase-locked path.
- * Same per-sample math as hotrc_dsss_extract_iq10_bits() (shared
- * hotrc_dsss_extract_sample), plus the mean-|I|+|Q| noise gate, so a slot
- * budget pays for one 16384-sample pass rather than conversion plus decode. */
+ * Uses the shared 4x decimated (4 MS/s) extractor
+ * hotrc_dsss_extract_iq10_bits_dec4(): a 1024 us capture only has to be
+ * visited 4x fewer times, which brings one decode to ~0.05 ms on the host
+ * (against 0.08 ms at 16 MS/s) and lets every slot in the 4.98 ms budget
+ * be attempted.  The noise gate and peak diagnostics use the same units as
+ * the 16 MS/s adapter. */
 static unsigned hotrc_s3_iq10_bits(const uint32_t *iq, uint8_t *out, unsigned max_bits,
                                    uint32_t *mean_out) {
-    int32_t sum_i = 0, sum_q = 0;
-    for (unsigned j = 0; j < HOTRC_S3_BURST_N; j += 8) {
-        int16_t ri = hotrc_dsss_iq10_i(iq[j]);
-        int16_t rq = hotrc_dsss_iq10_q(iq[j]);
-        sum_i += ri;
-        sum_q += rq;
-    }
-    int16_t dc_i = (int16_t)(sum_i / (int32_t)(HOTRC_S3_BURST_N / 8));
-    int16_t dc_q = (int16_t)(sum_q / (int32_t)(HOTRC_S3_BURST_N / 8));
-
-    hotrc_dsss_extract_state_t state;
-    hotrc_dsss_extract_reset(&state);
-    uint32_t sum_abs = 0;
     int16_t pk = s3_iq_peak;
-    unsigned nb = 0;
-    /* 16 samples per emitted bit for 16384 samples yields at most 1024 bits,
-     * below max_bits (1280): the loop always visits every sample, so the
-     * noise metric covers the whole capture. */
-    for (unsigned j = 0; j < HOTRC_S3_BURST_N; j++) {
-        uint32_t w = iq[j];
-        int16_t si = (int16_t)(hotrc_dsss_iq10_i(w) - dc_i);
-        int16_t sq = (int16_t)(hotrc_dsss_iq10_q(w) - dc_q);
-        int16_t ai = (si < 0) ? -si : si;
-        int16_t aq = (sq < 0) ? -sq : sq;
-        if (ai > pk) pk = ai;
-        if (aq > pk) pk = aq;
-        sum_abs += (uint32_t)(ai + aq);
-        int16_t oi = si >> 2;
-        int16_t oq = sq >> 2;
-        if (oi > 127) oi = 127; else if (oi < -128) oi = -128;
-        if (oq > 127) oq = 127; else if (oq < -128) oq = -128;
-        uint8_t bit;
-        if (hotrc_dsss_extract_sample(&state, (int8_t)oi, (int8_t)oq, &bit)) {
-            if (nb < max_bits) out[nb] = bit;
-            nb++;
-        }
-    }
+    uint32_t mean = 0;
+    unsigned nb = hotrc_dsss_extract_iq10_bits_dec4(iq, HOTRC_S3_BURST_N, out, max_bits,
+                                                    &mean, &pk);
     s3_iq_peak = pk;
-    if (mean_out) *mean_out = sum_abs / (HOTRC_S3_BURST_N * 2u);
-    return nb < max_bits ? nb : max_bits;
+    if (mean_out) *mean_out = mean;
+    return nb;
 }
+#endif /* HOTRC_S3_PLL_MODE && !HOTRC_S3_FIXED_FREQ */
+
+#if HOTRC_S3_PLL_MODE && !HOTRC_S3_FIXED_FREQ
+
+/* Non-blocking line queue for the timed loop. Burst serial writes can stall
+ * on the USB FIFO for milliseconds; a stall inside a slot would miss the
+ * next payload. Lines are therefore queued and drained only with
+ * burst_serial_try_send() in the wait window before the next slot. */
+#define HOTRC_S3_TX_Q 1024u
+static char s3_tx_q[HOTRC_S3_TX_Q];
+static unsigned s3_tx_head, s3_tx_tail;
+
+static void hotrc_s3_tx_enqueue(const char *s, unsigned n) {
+    if (n > HOTRC_S3_TX_Q - (s3_tx_head - s3_tx_tail)) return; /* drop whole line */
+    for (unsigned i = 0; i < n; i++) s3_tx_q[(s3_tx_head++) % HOTRC_S3_TX_Q] = s[i];
+}
+static void hotrc_s3_tx_pump(void) {
+    while (s3_tx_head != s3_tx_tail) {
+        unsigned at = s3_tx_tail % HOTRC_S3_TX_Q;
+        unsigned n = s3_tx_head - s3_tx_tail;
+        if (n > HOTRC_S3_TX_Q - at) n = HOTRC_S3_TX_Q - at;
+        if (n > 128u) n = 128u;
+        size_t sent = burst_serial_try_send(s3_tx_q + at, n);
+        if (!sent) break;
+        s3_tx_tail += (unsigned)sent;
+    }
+}
+static void hotrc_s3_tx_line(const char *s, int n) {
+    if (n <= 0) return;
+    hotrc_s3_tx_enqueue(s, (unsigned)n);
+    hotrc_s3_tx_pump();
+}
+
 #endif /* HOTRC_S3_PLL_MODE && !HOTRC_S3_FIXED_FREQ */
 
 static void hotrc_s3_print_ch(int freq_mhz, const hotrc_s3_frame_t *frame,
@@ -232,7 +251,11 @@ static void hotrc_s3_print_ch(int freq_mhz, const hotrc_s3_frame_t *frame,
                       (unsigned)frame->pwm_us[2], (unsigned)frame->pwm_us[3],
                       (unsigned)frame->pwm_us[4], (unsigned)frame->pwm_us[5]);
     (void)pkt_count;
+#if HOTRC_S3_PLL_MODE && !HOTRC_S3_FIXED_FREQ
+    hotrc_s3_tx_line(chline, cn);
+#else
     if (cn > 0) burst_serial_send(chline, (size_t)cn);
+#endif
 }
 
 #if HOTRC_S3_PLL_MODE && !HOTRC_S3_FIXED_FREQ
@@ -269,6 +292,7 @@ static bool hotrc_s3_pll_capture(hotrc_s3_frame_t *frame, uint32_t *mean_out) {
     s3_decode_attempt++;
     uint32_t crc_fail = 0;
     bool found = hotrc_s3_find_frame(s3_bits, nbits, frame, &crc_fail);
+    if (found) s3_pll_ok++;
     uint32_t dec_us = (uint32_t)(esp_timer_get_time() - dec_start);
     if (dec_us > s3_dec_us_max) s3_dec_us_max = dec_us;
     if (crc_fail) {
@@ -292,7 +316,7 @@ static void hotrc_s3_report(uint32_t now_ms, uint32_t *last_print_ms,
     *last_print_ms = now_ms;
     char line[420];
     int n = snprintf(line, sizeof(line),
-                     "[STAT] %dM fofs=%d IQ=%lu drop=%lu cap_fail=%lu cap_us=%lu pk=%d avg=%lu ok=%lu crc_fail=%lu dec=%lu hdr=%lu best=%lu retune=%lu retune_us=%lu lpf=%d lock=%d dir=%d ch=%d T=%ld err=%ld miss=%lu flip=%lu dec_us=%lu\r\n",
+                     "[STAT] %dM fofs=%d IQ=%lu drop=%lu cap_fail=%lu cap_us=%lu pk=%d avg=%lu ok=%lu crc_fail=%lu dec=%lu hdr=%lu best=%lu retune=%lu retune_us=%lu lpf=%d lock=%d dir=%d ch=%d T=%ld err=%ld miss=%lu flip=%lu dec_us=%lu att=%lu late=%lu okc=%lu\r\n",
                      (int)s3_freq_mhz, s3_fofs,
                      (unsigned long)s3_iq_ok,
                      (unsigned long)s3_iq_drop,
@@ -311,8 +335,10 @@ static void hotrc_s3_report(uint32_t now_ms, uint32_t *last_print_ms,
                      (int)s3_pll_locked, (int)s3_pll_dir, (int)s3_pll_ch,
                      (long)s3_pll_T_q4, (long)s3_pll_err_q4,
                      (unsigned long)s3_pll_miss, (unsigned long)s3_pll_flip,
-                     (unsigned long)s3_dec_us_max);
-    if (n > 0) burst_serial_send(line, (size_t)n);
+                     (unsigned long)s3_dec_us_max,
+                     (unsigned long)s3_pll_attempt, (unsigned long)s3_pll_late,
+                     (unsigned long)s3_pll_ok);
+    hotrc_s3_tx_line(line, n);
     s3_iq_peak = 0;
     s3_iq_mean = 0;
     s3_cap_us_max = 0;
@@ -335,6 +361,8 @@ static void hotrc_s3_pll_loop(void) {
     int tuned_mhz = HOTRC_S3_SEARCH_FREQ_MHZ;
     bool need_search_tune = false;
     bool last_pressed = false;
+    uint32_t slot_printed = 0;
+    s3_retune_us = 800;
 
     /* Hold the 2 MHz RX filter for the whole session: per-burst I2C filter
      * writes cost milliseconds and would collide with slot timing. */
@@ -403,45 +431,86 @@ static void hotrc_s3_pll_loop(void) {
             continue;
         }
 
-        /* Phase-locked hopping: predict the next slot on the H table. */
-        uint8_t next_ch = hotrc_ds600_v3_protocol.hop_channels[track.next_ch];
-        int next_mhz = (int)HOTRC_V3_CHANNEL_BASE_MHZ + next_ch;
+        /* Phase-locked hopping: predict the next slot on the H table.
+         *
+         * Slot scheduling follows the ELRS follower model: reachability
+         * (retune cost included) is checked before the LO moves, and a slot
+         * that cannot be attempted is skipped without counting as a miss.
+         * Only a captured slot that fails to decode is evidence against the
+         * predicted direction, so only it feeds the miss/flip counter. */
+        int next_mhz = 0;
+        int64_t payload_q4 = 0, latest_q4 = 0;
+        for (;;) {
+            uint8_t next_ch = hotrc_ds600_v3_protocol.hop_channels[track.next_ch];
+            next_mhz = (int)HOTRC_V3_CHANNEL_BASE_MHZ + next_ch;
+            payload_q4 = track.next_q4;
+            latest_q4 = payload_q4 - (int64_t)HOTRC_S3_LATEST_START_US * 16;
+            int64_t now_q4 = esp_timer_get_time() * 16;
+            int64_t cost_us = (next_mhz != tuned_mhz) ? (int64_t)s3_retune_us + 50 : 50;
+            if (now_q4 + cost_us * 16 <= latest_q4) break;
+            /* Unreachable: advance without a miss and try the next slot.
+             * Each advance moves the slot T (4.98 ms) into the future, so
+             * the loop converges after a bounded number of skips. */
+            if (slot_printed < 32u) {
+                slot_printed++;
+                char sl[96];
+                int sn = snprintf(sl, sizeof(sl), "[SLOT] step=%ld %dM LATE\r\n",
+                                  (long)track.next_step, next_mhz);
+                hotrc_s3_tx_line(sl, sn);
+            }
+            hotrc_slot_track_advance(&track, 1);
+            s3_pll_late++;
+        }
+
         if (next_mhz != tuned_mhz) {
             int64_t rt_start = esp_timer_get_time();
             int rc = hotrc_esp_sdr_retune((unsigned)next_mhz);
             uint32_t rt_us = (uint32_t)(esp_timer_get_time() - rt_start);
             s3_retune_count++;
             if (rt_us > s3_retune_us_max) s3_retune_us_max = rt_us;
+            if (rt_us < 3000u) s3_retune_us = (7u * s3_retune_us + rt_us + 4u) / 8u;
             if (rc == 0) {
                 tuned_mhz = next_mhz;
                 s3_freq_mhz = next_mhz;
             }
         }
 
-        int64_t payload_q4 = track.next_q4;
-        int64_t trigger_q4 = payload_q4 - (int64_t)HOTRC_S3_PAYLOAD_LEAD_US * 16;
-        int64_t latest_q4 = payload_q4 - (int64_t)HOTRC_S3_LATEST_START_US * 16;
-        int64_t now_us = esp_timer_get_time();
-        int64_t now_q4 = now_us * 16;
-
-        if (now_q4 > latest_q4) {
-            /* Too late for this slot: count a miss and move on (the miss
-             * may flip the direction or drop the lock). */
-            if (!hotrc_slot_track_skip(&track, 1)) need_search_tune = true;
+        if (esp_timer_get_time() * 16 > latest_q4) {
+            /* The retune overran the slot: skip it, still not a miss. */
+            if (slot_printed < 32u) {
+                slot_printed++;
+                char sl[96];
+                int sn = snprintf(sl, sizeof(sl), "[SLOT] step=%ld %dM LATE(retune)\r\n",
+                                  (long)track.next_step, next_mhz);
+                hotrc_s3_tx_line(sl, sn);
+            }
+            hotrc_slot_track_advance(&track, 1);
+            s3_pll_late++;
         } else {
-            if (now_q4 < trigger_q4) {
-                int64_t wait_us = (trigger_q4 - now_q4) / 16;
-                esp_rom_delay_us((uint32_t)wait_us);
+            int64_t trigger_q4 = payload_q4 - (int64_t)HOTRC_S3_PAYLOAD_LEAD_US * 16;
+            /* Drain queued output while waiting for the trigger; never block
+             * on serial inside the capture/decode window itself. */
+            for (;;) {
+                int64_t left_q4 = trigger_q4 - esp_timer_get_time() * 16;
+                if (left_q4 <= 0) break;
+                hotrc_s3_tx_pump();
+                int64_t left_us = left_q4 / 16;
+                esp_rom_delay_us((uint32_t)(left_us > 100 ? 100 : left_us));
             }
             hotrc_s3_frame_t frame;
             uint32_t mean = 0;
+            uint32_t step = (uint32_t)track.next_step;
+            uint8_t step_ch = track.next_ch;
             bool ok = hotrc_s3_pll_capture(&frame, &mean);
+            s3_pll_attempt++;
             if (ok) {
                 int64_t payload_us = s3_last_pkt_us;
                 int64_t p_q4 = payload_us * 16;
                 /* A far-off decode is a near-miss, not a phase anchor: the
                  * slot counts as missed toward a direction flip. */
-                if (hotrc_slot_track_decode(&track, track.next_step, track.next_ch, p_q4)) {
+                bool anchored = hotrc_slot_track_decode(&track, track.next_step,
+                                                        step_ch, p_q4);
+                if (anchored) {
                     hotrc_slot_track_advance(&track, 1);
                 } else if (!hotrc_slot_track_skip(&track, 1)) {
                     need_search_tune = true;
@@ -453,8 +522,28 @@ static void hotrc_s3_pll_loop(void) {
                     printed++;
                     hotrc_s3_print_ch(next_mhz, &frame, dt_ms, pkt_count);
                 }
+                if (slot_printed < 32u) {
+                    slot_printed++;
+                    char sl[128];
+                    int sn = snprintf(sl, sizeof(sl),
+                                      "[SLOT] step=%lu %dM OK base=%u err=%ld%s\r\n",
+                                      (unsigned long)step, next_mhz,
+                                      (unsigned)frame.base_bit, (long)track.last_err_q4,
+                                      anchored ? "" : " NEAR");
+                    hotrc_s3_tx_line(sl, sn);
+                }
             } else {
-                /* Header hit with bad CRC is still a miss for phase locking. */
+                /* A captured slot that did not decode is a real miss. */
+                if (slot_printed < 32u) {
+                    slot_printed++;
+                    char sl[128];
+                    int sn = snprintf(sl, sizeof(sl),
+                                      "[SLOT] step=%lu %dM FAIL hdr=%lu best=%lu\r\n",
+                                      (unsigned long)step, next_mhz,
+                                      (unsigned long)s3_hdr_hit,
+                                      (unsigned long)s3_best_hdr_err);
+                    hotrc_s3_tx_line(sl, sn);
+                }
                 if (!hotrc_slot_track_skip(&track, 1)) need_search_tune = true;
             }
         }

@@ -69,11 +69,17 @@ static inline void hotrc_dsss_extract_reset(hotrc_dsss_extract_state_t *state) {
 
 /* Process one int8 I/Q pair.  Returns true when the edge PLL emits a bit.
  * Keeping this sample-level operation shared makes packed-IQ adapters use
- * exactly the same discriminator and edge tracking as the int8 frontend. */
-static inline bool hotrc_dsss_extract_sample(hotrc_dsss_extract_state_t *state,
-                                              int8_t raw_i, int8_t raw_q,
-                                              uint8_t *out_bit) {
-    /* 16 MSps / 1 Mbps = 16.0 samples per symbol (Q8 = 4096, half = 2048). */
+ * exactly the same discriminator and edge tracking as the int8 frontend.
+ *
+ * `phase_inc_q8` is the PLL phase step per input pair in Q8 sample units:
+ * 256 for a 16 MS/s stream (16 samples per 1 us chip) and 1024 for a 4x
+ * decimated 4 MS/s stream (4 samples per chip). `dc_shift` is the shift of
+ * the discriminator DC tracker; a faster tracker follows a carrier offset
+ * (LO error) without chasing noise. */
+static inline bool hotrc_dsss_extract_step(hotrc_dsss_extract_state_t *state,
+                                            int8_t raw_i, int8_t raw_q,
+                                            int32_t phase_inc_q8, int dc_shift,
+                                            uint8_t *out_bit) {
     const int32_t sps_q8      = 4096;
     const int32_t half_sps_q8 = 2048;
     int16_t cur_i = (int16_t)(((int16_t)raw_i + state->i_hist) >> 1);
@@ -88,7 +94,7 @@ static inline bool hotrc_dsss_extract_sample(hotrc_dsss_extract_state_t *state,
 
     /* Multiplication avoids the undefined behaviour of left-shifting a
      * negative FM value while retaining the original Q8 accumulator. */
-    state->dc_est += ((fm * 256) - state->dc_est) >> 10;
+    state->dc_est += ((fm * 256) - state->dc_est) >> dc_shift;
     int32_t metric = fm - (state->dc_est >> 8);
     uint8_t cur_sign = (metric > 0) ? 1u : 0u;
 
@@ -102,13 +108,20 @@ static inline bool hotrc_dsss_extract_sample(hotrc_dsss_extract_state_t *state,
     }
 
     int32_t prev_phase = state->phase_q8;
-    state->phase_q8 += 256;
+    state->phase_q8 += phase_inc_q8;
     bool emit = prev_phase < half_sps_q8 && state->phase_q8 >= half_sps_q8;
     if (emit) *out_bit = cur_sign;
     while (state->phase_q8 >= sps_q8) {
         state->phase_q8 -= sps_q8;
     }
     return emit;
+}
+
+static inline bool hotrc_dsss_extract_sample(hotrc_dsss_extract_state_t *state,
+                                              int8_t raw_i, int8_t raw_q,
+                                              uint8_t *out_bit) {
+    /* 16 MSps / 1 Mbps = 16.0 samples per symbol; original DC tracker. */
+    return hotrc_dsss_extract_step(state, raw_i, raw_q, 256, 10, out_bit);
 }
 
 static inline unsigned hotrc_dsss_extract_bits(const int8_t *iq, size_t n, uint8_t *out, unsigned max_bits) {

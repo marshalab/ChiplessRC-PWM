@@ -151,8 +151,12 @@ static inline bool hotrc_slot_track_miss(hotrc_slot_track_t *t)
     return true;
 }
 
-/* Advance past `slots` slots that can no longer be serviced, counting them as
- * misses (a direction flip or lock drop can happen on the way). */
+/* Advance past `slots` slots that were serviced but did not decode, counting
+ * them as misses (a direction flip or lock drop can happen on the way).
+ * Slots that could never be attempted (the loop woke up too late for the
+ * trigger, or the retune would overrun the slot) must use
+ * hotrc_slot_track_advance() instead: only a slot that was actually
+ * captured and failed is evidence against the predicted direction. */
 static inline bool hotrc_slot_track_skip(hotrc_slot_track_t *t, int64_t slots)
 {
     bool alive = t->locked;
