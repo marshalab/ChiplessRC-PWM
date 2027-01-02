@@ -91,7 +91,63 @@ int main(void)
         assert(frame.pwm_us[channel] == 1000);
     }
 
-    printf("hotrc_dsss payload-only/IQ10 host tests PASSED (%u bits, %u channels)\n",
+    /* 4x decimated IQ10 extractor (the timed S3 path): a boxcar of four
+     * pairs gives 4 samples per chip at 4 MS/s.  The carrier offset sweep
+     * covers +/-400 kHz in 80 kHz steps, the narrow_H carrier offset
+     * (-236 kHz) included; every offset must still decode the same frame. */
+    static uint32_t swept[TEST_PAIRS];
+    static uint8_t dec4_bits[1024];
+    for (int foff_khz = -400; foff_khz <= 400; foff_khz += 80) {
+        double phase = 0.0;
+        double frequency_offset = (double)foff_khz * 1000.0;
+        for (unsigned pair = 0; pair < TEST_PAIRS; pair++) {
+            unsigned bit_index = pair / TEST_SPS;
+            uint8_t bit = bit_index < source_count ? source_bits[bit_index] : 0u;
+            double frequency = (bit ? 250000.0 : -250000.0) + frequency_offset;
+            double vi = 100.0 * cos(phase), vq = 100.0 * sin(phase);
+            phase += 2.0 * M_PI * frequency / 16000000.0;
+            int16_t raw_i = (int16_t)(lround(vi) * 4 + 37);
+            int16_t raw_q = (int16_t)(lround(vq) * 4 - 29);
+            swept[pair] = (uint32_t)(raw_i & 0x3FF) | ((uint32_t)(raw_q & 0x3FF) << 10);
+        }
+        uint32_t mean = 0;
+        int16_t peak = 0;
+        unsigned dec4_count = hotrc_dsss_extract_iq10_bits_dec4(swept, TEST_PAIRS, dec4_bits,
+                                                               sizeof(dec4_bits), &mean, &peak);
+        assert(dec4_count > 900u && dec4_count <= sizeof(dec4_bits));
+        assert(mean > 0u);
+        hotrc_dsss_frame_t dec4_frame;
+        uint32_t dec4_crc_fail = 0;
+        assert(hotrc_dsss_find_frame(dec4_bits, dec4_count, &dec4_frame, &dec4_crc_fail));
+        assert(dec4_frame.pad == 0);
+        assert(dec4_frame.pwm_us[0] == 1470);
+        assert(dec4_frame.pwm_us[1] == 1490);
+        for (unsigned channel = 2; channel < HOTRC_CHANNEL_COUNT; channel++) {
+            assert(dec4_frame.pwm_us[channel] == 1000);
+        }
+    }
+    /* Pure noise must never decode, and the mean metric must stay small. */
+    static uint32_t noise[TEST_PAIRS];
+    unsigned noise_state = 12345u;
+    for (unsigned pair = 0; pair < TEST_PAIRS; pair++) {
+        noise_state = noise_state * 1103515245u + 12345u;
+        int16_t ni = (int16_t)(((int)((noise_state >> 16) & 0xFF) - 128) / 3);
+        noise_state = noise_state * 1103515245u + 12345u;
+        int16_t nq = (int16_t)(((int)((noise_state >> 16) & 0xFF) - 128) / 3);
+        noise[pair] = (uint32_t)(ni & 0x3FF) | ((uint32_t)(nq & 0x3FF) << 10);
+    }
+    uint32_t noise_mean = 0;
+    int16_t noise_peak = 0;
+    unsigned noise_count = hotrc_dsss_extract_iq10_bits_dec4(noise, TEST_PAIRS, dec4_bits,
+                                                             sizeof(dec4_bits), &noise_mean,
+                                                             &noise_peak);
+    hotrc_dsss_frame_t noise_frame;
+    uint32_t noise_crc_fail = 0;
+    assert(noise_count > 900u);
+    assert(noise_mean < 80u); /* below HOTRC_S3_MIN_AVG: skip decode on noise */
+    assert(!hotrc_dsss_find_frame(dec4_bits, noise_count, &noise_frame, &noise_crc_fail));
+
+    printf("hotrc_dsss payload-only/IQ10 host tests PASSED (%u bits, %u channels, dec4 +/-400 kHz)\n",
            packed_count, HOTRC_CHANNEL_COUNT);
     return 0;
 }

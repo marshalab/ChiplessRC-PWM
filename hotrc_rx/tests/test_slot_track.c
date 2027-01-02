@@ -167,7 +167,43 @@ int main(void)
     int64_t tdiff = t.T_q4 - T_true;
     if (tdiff < 0) tdiff = -tdiff;
     assert(tdiff < T_true / 100); /* within 1 % */
-    printf("hotrc_slot_track host tests PASSED (max prediction error %ld q4, T error %ld q4)\n",
-           (long)max_err, (long)tdiff);
+    /* 11. Scheduler semantics: slots the loop could never attempt (woke up
+     *     too late, retune overran) are advanced with advance(), not skip(),
+     *     and therefore never flip the direction or drop the lock.  A
+     *     decode at every second slot still tracks the whole ramp; the
+     *     un-attempted slots in between must not be counted as misses. */
+    hotrc_slot_track_init(&t, HOPS);
+    hotrc_slot_track_acquire(&t, 6, 50000);
+    const int64_t T_true2 = HOTRC_SLOT_T_INIT_Q4 + HOTRC_SLOT_T_INIT_Q4 / 100; /* +1 % */
+    int64_t step2 = 0;
+    int64_t max_err2 = 0;
+    for (unsigned i = 0; i < 200; i++) {
+        /* Odd slots: unreachable in this model, advanced without a miss. */
+        hotrc_slot_track_advance(&t, 1);
+        step2++;
+        /* Even slots: captured and decoded. */
+        step2++;
+        int64_t p = 50000 + step2 * T_true2;
+        int64_t err = p - t.next_q4;
+        int64_t aerr = err < 0 ? -err : err;
+        if (i > 30 && aerr > max_err2) max_err2 = aerr;
+        assert(t.next_ch == (uint8_t)((6 + step2) % HOPS));
+        assert(hotrc_slot_track_decode(&t, t.next_step, t.next_ch, p));
+        hotrc_slot_track_advance(&t, 1);
+        assert(t.dir == 1 && t.flips == 0 && t.misses == 0);
+    }
+    assert(max_err2 < 1536); /* within the capture lead window */
+    /* The same pattern with skip() on the un-attempted slots would have
+     * flipped the direction after MISS_LIMIT skipped slots. */
+    hotrc_slot_track_init(&t, HOPS);
+    hotrc_slot_track_acquire(&t, 6, 50000);
+    for (unsigned i = 0; i < HOTRC_SLOT_MISS_LIMIT; i++) {
+        assert(hotrc_slot_track_skip(&t, 1));
+    }
+    assert(t.dir == -1);
+
+    printf("hotrc_slot_track host tests PASSED (max prediction error %ld q4, T error %ld q4,"
+           " skipped-slot error %ld q4)\n",
+           (long)max_err, (long)tdiff, (long)max_err2);
     return 0;
 }
